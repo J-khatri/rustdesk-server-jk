@@ -591,6 +591,13 @@ impl RendezvousServer {
                     return true;
                 }
                 Some(rendezvous_message::Union::RequestRelay(rf)) => {
+                    // HelpLink: in dealer-key mode a relay request that starts a
+                    // session (forced relay skips the punch hole step) must carry
+                    // an active dealer key too.
+                    if dealer_keys::enabled() && !initiator_key_ok(key, &rf.licence_key, &rf.id) {
+                        log::warn!("Drop RequestRelay from {addr}: invalid dealer key");
+                        return false;
+                    }
                     if let Err(err) = validate_relay_uuid(&rf.uuid) {
                         log::warn!(
                             "Drop RequestRelay from {addr}: {err} (length {})",
@@ -792,7 +799,7 @@ impl RendezvousServer {
         ws: bool,
     ) -> ResultType<(RendezvousMessage, Option<SocketAddr>)> {
         let mut ph = ph;
-        if !key.is_empty() && ph.licence_key != key {
+        if !initiator_key_ok(key, &ph.licence_key, &ph.id) {
             log::warn!("Authentication failed from {} for peer {} - invalid key", addr, ph.id);
             let mut msg_out = RendezvousMessage::new();
             msg_out.set_punch_hole_response(PunchHoleResponse {

@@ -730,3 +730,148 @@ mod tests {
         std::env::set_current_dir(directory.path().parent().unwrap()).unwrap();
     }
 }
+
+// ---------------------------------------------------------------------------
+// HelpLink patch: per-dealer licence keys
+//
+// Stock behaviour: one shared key (-k) gates every connection request.
+// With DEALER_KEYS_FILE set, a connection can only be INITIATED with a key
+// listed in that file (one key per line, optional label after whitespace,
+// '#' starts a comment). Revoking a dealer = delete the line; the file is
+// re-read automatically (checked every few seconds), no restart needed.
+// The shared server key keeps working for the TARGET side of a relay
+// (customers' clients), so hbbr must still run with the shared key (-k _).
+// ---------------------------------------------------------------------------
+pub mod dealer_keys {
+    use std::{
+        collections::HashMap,
+        sync::Mutex,
+        time::{Duration, Instant, SystemTime},
+    };
+
+    const RELOAD_CHECK: Duration = Duration::from_secs(5);
+    /// Ignore trivially short keys so a typo in the file cannot open the door.
+    const MIN_KEY_LEN: usize = 16;
+
+    struct State {
+        keys: HashMap<String, String>, // key -> label
+        mtime: Option<SystemTime>,
+        last_check: Option<Instant>,
+    }
+
+    lazy_static::lazy_static! {
+        static ref STATE: Mutex<State> = Mutex::new(State {
+            keys: HashMap::new(),
+            mtime: None,
+            last_check: None,
+        });
+    }
+
+    fn file_path() -> Option<String> {
+        match std::env::var("DEALER_KEYS_FILE") {
+            Ok(p) if !p.trim().is_empty() => Some(p),
+            _ => None,
+        }
+    }
+
+    /// True when per-dealer key mode is switched on.
+    pub fn enabled() -> bool {
+        file_path().is_some()
+    }
+
+    pub(crate) fn parse(text: &str) -> HashMap<String, String> {
+        let mut m = HashMap::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut it = line.splitn(2, char::is_whitespace);
+            let key = it.next().unwrap_or("").trim();
+            let label = it.next().unwrap_or("").trim();
+            if key.len() >= MIN_KEY_LEN {
+                m.insert(key.to_owned(), label.to_owned());
+            }
+        }
+        m
+    }
+
+    fn refresh(state: &mut State) {
+        let path = match file_path() {
+            Some(p) => p,
+            None => return,
+        };
+        if let Some(t) = state.last_check {
+            if t.elapsed() < RELOAD_CHECK {
+                return;
+            }
+        }
+        state.last_check = Some(Instant::now());
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if mtime.is_some() && mtime == state.mtime {
+            return;
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                state.keys = parse(&text);
+                state.mtime = mtime;
+                hbb_common::log::info!("dealer keys loaded: {} active", state.keys.len());
+            }
+            Err(e) => {
+                // Keep the previous list: a transient read error must not lock
+                // every dealer out. At startup the list is empty (fail closed).
+                hbb_common::log::warn!("cannot read dealer keys file {}: {}", path, e);
+            }
+        }
+    }
+
+    /// Returns the dealer's label if `key` is an active dealer key.
+    pub fn lookup(key: &str) -> Option<String> {
+        if key.is_empty() {
+            return None;
+        }
+        let mut st = STATE.lock().unwrap();
+        refresh(&mut st);
+        st.keys.get(key).cloned()
+    }
+}
+
+/// May this request INITIATE a connection? (hbbs: punch hole / relay request.)
+/// `target` is the ID being connected to, used only for the usage log.
+pub fn initiator_key_ok(server_key: &str, presented: &str, target: &str) -> bool {
+    if dealer_keys::enabled() {
+        return match dealer_keys::lookup(presented) {
+            Some(label) => {
+                log::info!("dealer '{}' connecting to {}", label, target);
+                true
+            }
+            None => false,
+        };
+    }
+    server_key.is_empty() || presented == server_key
+}
+
+/// May this key open a relay leg? (hbbr.) The shared server key is accepted for
+/// the target (customer) side; an active dealer key for the initiating side.
+pub fn relay_key_ok(server_key: &str, presented: &str) -> bool {
+    if !dealer_keys::enabled() {
+        return server_key.is_empty() || presented == server_key;
+    }
+    (!server_key.is_empty() && presented == server_key)
+        || dealer_keys::lookup(presented).is_some()
+}
+
+#[cfg(test)]
+mod dealer_keys_tests {
+    use super::dealer_keys::parse;
+
+    #[test]
+    fn parses_keys_labels_comments_and_short_keys() {
+        let text = "# comment\n\nAAAAAAAAAAAAAAAAAAAA dealer_one\nBBBBBBBBBBBBBBBBBBBB\nshort dealer_x\n";
+        let m = parse(text);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m.get("AAAAAAAAAAAAAAAAAAAA").unwrap(), "dealer_one");
+        assert_eq!(m.get("BBBBBBBBBBBBBBBBBBBB").unwrap(), "");
+        assert!(m.get("short").is_none());
+    }
+}
