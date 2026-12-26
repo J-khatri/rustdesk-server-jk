@@ -1,6 +1,8 @@
 name: dk-build
 on:
   workflow_dispatch:
+  push:
+    branches: [dealer-keys]
 
 jobs:
   linux-amd64:
