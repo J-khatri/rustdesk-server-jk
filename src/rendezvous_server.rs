@@ -1498,6 +1498,25 @@ impl RendezvousServer {
                                 });
                                 Self::send_to_sink(&mut sink, msg_out).await;
                             }
+                            Ok(RendezvousMessage { union: Some(rendezvous_message::Union::OnlineRequest(or)), .. }) => {
+                                // HelpLink: the dealer app asks "which of these IDs are online?"
+                                // over WebSocket (the raw port is closed to the internet).
+                                let mut states = BytesMut::zeroed((or.peers.len() + 7) / 8);
+                                for (i, peer_id) in or.peers.iter().enumerate() {
+                                    if let Some(peer) = self.pm.get_in_memory(peer_id).await {
+                                        let elapsed = peer.read().await.last_reg_time.elapsed().as_millis() as i64;
+                                        if elapsed < REG_TIMEOUT {
+                                            states[i / 8] |= 0x01 << (7 - i % 8);
+                                        }
+                                    }
+                                }
+                                let mut msg_out = RendezvousMessage::new();
+                                msg_out.set_online_response(OnlineResponse {
+                                    states: states.into(),
+                                    ..Default::default()
+                                });
+                                Self::send_to_sink(&mut sink, msg_out).await;
+                            }
                             _ => {
                                 if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await
                                     && registered.is_none()
