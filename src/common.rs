@@ -851,6 +851,27 @@ pub fn initiator_key_ok(server_key: &str, presented: &str, target: &str) -> bool
     server_key.is_empty() || presented == server_key
 }
 
+/// HelpLink: label of the dealer a licence key belongs to ("" if none).
+pub fn dealer_label(presented: &str) -> String {
+    dealer_keys::lookup(presented).unwrap_or_default()
+}
+
+/// HelpLink: append one JSON line (with a UTC timestamp) to the file named by the
+/// environment variable CONNECTION_LOG_FILE. Does nothing when it is not set.
+/// Used for the connection records: who connected to whom, from which IP
+/// addresses, when, and for how long.
+pub fn log_event(mut v: serde_json::Value) {
+    use std::io::Write;
+    let path = match std::env::var("CONNECTION_LOG_FILE") {
+        Ok(p) if !p.trim().is_empty() => p,
+        _ => return,
+    };
+    v["ts"] = serde_json::json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{}", v);
+    }
+}
+
 /// May this key open a relay leg? (hbbr.) The shared server key is accepted for
 /// the target (customer) side; an active dealer key for the initiating side.
 pub fn relay_key_ok(server_key: &str, presented: &str) -> bool {
@@ -873,5 +894,25 @@ mod dealer_keys_tests {
         assert_eq!(m.get("AAAAAAAAAAAAAAAAAAAA").unwrap(), "dealer_one");
         assert_eq!(m.get("BBBBBBBBBBBBBBBBBBBB").unwrap(), "");
         assert!(m.get("short").is_none());
+    }
+}
+
+#[cfg(test)]
+mod connection_log_tests {
+    #[test]
+    fn writes_one_json_line_per_event() {
+        let path = std::env::temp_dir().join("helplink-connlog-test.jsonl");
+        let _ = std::fs::remove_file(&path);
+        std::env::set_var("CONNECTION_LOG_FILE", &path);
+        super::log_event(serde_json::json!({"ev": "relay_request", "dealer": "d1"}));
+        super::log_event(serde_json::json!({"ev": "session_end", "secs": 5}));
+        std::env::remove_var("CONNECTION_LOG_FILE");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(v["dealer"], "d1");
+        assert!(v["ts"].as_str().unwrap().ends_with('Z'));
+        let _ = std::fs::remove_file(&path);
     }
 }

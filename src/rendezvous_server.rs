@@ -626,9 +626,18 @@ impl RendezvousServer {
                         self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
                     }
                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
+                        let peer_addr = peer.read().await.socket_addr;
+                        // HelpLink connection record (start of a relayed session).
+                        log_event(serde_json::json!({
+                            "ev": "relay_request",
+                            "dealer": dealer_label(&rf.licence_key),
+                            "dealer_ip": try_into_v4(addr).ip().to_string(),
+                            "target_id": rf.id,
+                            "target_ip": try_into_v4(peer_addr).ip().to_string(),
+                            "uuid": rf.uuid,
+                        }));
                         let mut msg_out = RendezvousMessage::new();
                         msg_out.set_request_relay(relay_request_for_peer(rf, addr));
-                        let peer_addr = peer.read().await.socket_addr;
                         self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
                     }
                     return true;
@@ -910,6 +919,14 @@ impl RendezvousServer {
                 return Ok((msg_out, None));
             }
             
+            // HelpLink connection record (a dealer asks to reach this ID).
+            log_event(serde_json::json!({
+                "ev": "punch_request",
+                "dealer": dealer_label(&ph.licence_key),
+                "dealer_ip": try_into_v4(addr).ip().to_string(),
+                "target_id": id,
+                "target_ip": try_into_v4(peer_addr).ip().to_string(),
+            }));
             // record punch hole request (from addr -> peer id/peer_addr)
             record_punch_req(
                 try_into_v4(addr).ip().to_string(),

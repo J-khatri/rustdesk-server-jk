@@ -500,6 +500,12 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                         drop(peers);
                         log::info!("Relayrequest {} from {} got paired", rf.uuid, addr);
                         let id = format!("{}:{}", addr.ip(), addr.port());
+                        let session_started = std::time::Instant::now();
+                        crate::common::log_event(serde_json::json!({
+                            "ev": "session_start",
+                            "uuid": rf.uuid,
+                            "leg_ip": hbb_common::try_into_v4(addr).ip().to_string(),
+                        }));
                         USAGE.write().await.insert(id.clone(), Default::default());
                         if !stream.is_ws() && !peer.is_ws() {
                             peer.set_raw();
@@ -516,6 +522,15 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                         } else {
                             log::info!("Relay of {} closed", addr);
                         }
+                        // HelpLink connection record (end of the session).
+                        let bytes = USAGE.read().await.get(&id).map(|u| u.1 as u64 / 8).unwrap_or(0);
+                        crate::common::log_event(serde_json::json!({
+                            "ev": "session_end",
+                            "uuid": rf.uuid,
+                            "leg_ip": hbb_common::try_into_v4(addr).ip().to_string(),
+                            "secs": session_started.elapsed().as_secs(),
+                            "bytes": bytes,
+                        }));
                         USAGE.write().await.remove(&id);
                     } else {
                         log::info!("New relay request {} from {}", rf.uuid, addr);
