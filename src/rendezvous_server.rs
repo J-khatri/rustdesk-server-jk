@@ -124,6 +124,11 @@ const PUNCH_REQ_DEDUPE_SEC: u64 = 60;
 // feeding that peer's WebSocket connection.
 static WS_PEERS: Lazy<TokioMutex<HashMap<SocketAddr, mpsc::UnboundedSender<Bytes>>>> =
     Lazy::new(|| TokioMutex::new(HashMap::new()));
+// HelpLink: remembers which dealer asked for which ID, so the relay response (which
+// carries the session uuid) can be written to the connection record with the
+// dealer's name. Key = (dealer ip, target id).
+static DEALER_BY_PAIR: Lazy<TokioMutex<HashMap<(String, String), String>>> =
+    Lazy::new(|| TokioMutex::new(HashMap::new()));
 const WS_HEARTBEAT_SEC: u64 = 10;
 const WS_REGISTERED_IDLE_SEC: u64 = 45;
 static PUNCH_REQ_MAX: Lazy<usize> =
@@ -653,6 +658,24 @@ impl RendezvousServer {
                     let addr_b = AddrMangle::decode(&rr.socket_addr);
                     rr.socket_addr = Default::default();
                     let id = rr.id();
+                    // HelpLink connection record: ties the session uuid to the dealer.
+                    {
+                        let dealer_ip = try_into_v4(addr_b).ip().to_string();
+                        let dealer = DEALER_BY_PAIR
+                            .lock()
+                            .await
+                            .get(&(dealer_ip.clone(), id.to_owned()))
+                            .cloned()
+                            .unwrap_or_default();
+                        log_event(serde_json::json!({
+                            "ev": "relay_response",
+                            "dealer": dealer,
+                            "dealer_ip": dealer_ip,
+                            "target_id": id,
+                            "target_ip": try_into_v4(addr).ip().to_string(),
+                            "uuid": rr.uuid,
+                        }));
+                    }
                     if !id.is_empty() {
                         let pk = self.get_pk(&rr.version, id.to_owned()).await;
                         rr.set_pk(pk);
@@ -920,9 +943,20 @@ impl RendezvousServer {
             }
             
             // HelpLink connection record (a dealer asks to reach this ID).
+            let dealer_name = dealer_label(&ph.licence_key);
+            {
+                let mut m = DEALER_BY_PAIR.lock().await;
+                if m.len() > 2000 {
+                    m.clear();
+                }
+                m.insert(
+                    (try_into_v4(addr).ip().to_string(), id.clone()),
+                    dealer_name.clone(),
+                );
+            }
             log_event(serde_json::json!({
                 "ev": "punch_request",
-                "dealer": dealer_label(&ph.licence_key),
+                "dealer": dealer_name,
                 "dealer_ip": try_into_v4(addr).ip().to_string(),
                 "target_id": id,
                 "target_ip": try_into_v4(peer_addr).ip().to_string(),
