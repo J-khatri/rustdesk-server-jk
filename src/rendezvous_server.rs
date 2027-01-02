@@ -918,6 +918,8 @@ impl RendezvousServer {
             let mut msg_out = RendezvousMessage::new();
             msg_out.set_punch_hole_response(PunchHoleResponse {
                 failure: punch_hole_response::Failure::LICENSE_MISMATCH.into(),
+                // HelpLink: say WHY (data limit, subscription ended ...) when the portal told us
+                other_failure: crate::common::initiator_refusal(&ph.licence_key),
                 ..Default::default()
             });
             return Ok((msg_out, None));

@@ -767,6 +767,84 @@ pub mod dealer_keys {
         });
     }
 
+    // Keys that are known but currently refused, with the reason to show the dealer
+    // (data limit reached, subscription ended, account suspended). Written by the portal
+    // next to the key file as `dealer_blocked.txt`: "<key> <message>" per line.
+    struct Blocked {
+        map: HashMap<String, String>,
+        mtime: Option<SystemTime>,
+        last_check: Option<Instant>,
+    }
+
+    lazy_static::lazy_static! {
+        static ref BLOCKED: Mutex<Blocked> = Mutex::new(Blocked {
+            map: HashMap::new(),
+            mtime: None,
+            last_check: None,
+        });
+    }
+
+    fn blocked_path() -> Option<String> {
+        if let Ok(p) = std::env::var("DEALER_BLOCKED_FILE") {
+            if !p.trim().is_empty() {
+                return Some(p);
+            }
+        }
+        let keys = file_path()?;
+        Some(
+            std::path::Path::new(&keys)
+                .with_file_name("dealer_blocked.txt")
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+
+    pub(crate) fn parse_blocked(text: &str) -> HashMap<String, String> {
+        let mut m = HashMap::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut it = line.splitn(2, char::is_whitespace);
+            let key = it.next().unwrap_or("").trim();
+            let msg = it.next().unwrap_or("").trim();
+            if key.len() >= MIN_KEY_LEN && !msg.is_empty() {
+                // the text goes to the client as an error message: keep it short and plain
+                m.insert(key.to_owned(), msg.chars().take(200).collect());
+            }
+        }
+        m
+    }
+
+    /// Why a known key is refused right now, if the portal said so.
+    pub fn blocked_reason(key: &str) -> Option<String> {
+        if key.is_empty() {
+            return None;
+        }
+        let path = blocked_path()?;
+        let mut st = BLOCKED.lock().unwrap();
+        let due = st.last_check.map_or(true, |t| t.elapsed() >= RELOAD_CHECK);
+        if due {
+            st.last_check = Some(Instant::now());
+            match std::fs::metadata(&path).and_then(|m| m.modified()) {
+                Ok(mtime) => {
+                    if st.mtime != Some(mtime) {
+                        if let Ok(text) = std::fs::read_to_string(&path) {
+                            st.map = parse_blocked(&text);
+                            st.mtime = Some(mtime);
+                        }
+                    }
+                }
+                Err(_) => {
+                    st.map.clear();
+                    st.mtime = None;
+                }
+            }
+        }
+        st.map.get(key).cloned()
+    }
+
     fn file_path() -> Option<String> {
         match std::env::var("DEALER_KEYS_FILE") {
             Ok(p) if !p.trim().is_empty() => Some(p),
@@ -851,6 +929,11 @@ pub fn initiator_key_ok(server_key: &str, presented: &str, target: &str) -> bool
     server_key.is_empty() || presented == server_key
 }
 
+/// HelpLink: message for a dealer whose key is refused for a known reason ("" if none).
+pub fn initiator_refusal(presented: &str) -> String {
+    dealer_keys::blocked_reason(presented).unwrap_or_default()
+}
+
 /// HelpLink: label of the dealer a licence key belongs to ("" if none).
 pub fn dealer_label(presented: &str) -> String {
     dealer_keys::lookup(presented).unwrap_or_default()
@@ -884,7 +967,14 @@ pub fn relay_key_ok(server_key: &str, presented: &str) -> bool {
 
 #[cfg(test)]
 mod dealer_keys_tests {
-    use super::dealer_keys::parse;
+    use super::dealer_keys::{parse, parse_blocked};
+
+    #[test]
+    fn blocked_file_is_parsed() {
+        let m = parse_blocked("# x\nabcdefghijklmnop0 Monthly data limit reached.\nshort nope\nabcdefghijklmnop1\n");
+        assert_eq!(m.len(), 1);
+        assert_eq!(m["abcdefghijklmnop0"], "Monthly data limit reached.");
+    }
 
     #[test]
     fn parses_keys_labels_comments_and_short_keys() {
